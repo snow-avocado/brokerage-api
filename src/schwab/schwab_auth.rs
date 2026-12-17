@@ -77,6 +77,7 @@ impl SchwabAuth {
     /// # Returns
     ///
     /// A new `SchwabAuth` instance.
+    #[allow(clippy::should_implement_trait)]
     pub fn default() -> Self {
         Self {
             reqwest_client: Arc::new(Client::new()),
@@ -136,7 +137,7 @@ impl SchwabAuth {
 
         // Save the tokens to a local file.
         info!("Saving tokens to {}", self.tokens_file_path);
-        fs::write(self.tokens_file_path.to_owned(), json_string)?;
+        fs::write(&self.tokens_file_path, json_string)?;
         info!("Tokens saved successfully!");
 
         Ok(())

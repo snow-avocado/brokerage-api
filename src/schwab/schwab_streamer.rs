@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::anyhow;
@@ -17,10 +17,22 @@ use tokio::{
     net::TcpStream,
     sync::{Mutex, mpsc},
     task::JoinHandle,
-    time::timeout,
+    time::{sleep_until, timeout},
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use tracing::{debug, warn, trace};
+
+fn configure_stream_socket(stream: &TcpStream) -> std::io::Result<()> {
+    stream.set_nodelay(true)?;
+    let socket = socket2::SockRef::from(stream);
+    socket.set_keepalive(true)?;
+    socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(3),
+    )
+}
 
 use crate::{
     schwab::{
@@ -265,12 +277,10 @@ impl SchwabStreamerInner {
             }
             Command::Login => {
                 debug!("Received login response: {:?}", response);
-                if let Some(content) = &response.content {
-                    if let Some(code) = content.get("code").and_then(Value::as_u64) {
-                        if code == 0 {
-                            self.is_active.store(true, Ordering::SeqCst);
-                        }
-                    }
+                if let Some(content) = &response.content
+                    && content.get("code").and_then(Value::as_u64) == Some(0)
+                {
+                    self.is_active.store(true, Ordering::SeqCst);
                 }
             }
             Command::Logout => {
@@ -290,11 +300,108 @@ pub struct SchwabStreamer {
     streamer_info: Arc<Value>,
 }
 
-#[derive(Debug, Clone, Default)]
+const DEFAULT_STREAMER_PING_INTERVAL: Duration = Duration::from_secs(20);
+const DEFAULT_STREAMER_PONG_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone)]
 pub struct SchwabStreamerStartConfig {
     pub connect_timeout: Option<Duration>,
     pub login_send_timeout: Option<Duration>,
     pub login_ack_timeout: Option<Duration>,
+    /// How often to send a WebSocket ping. `None` disables client pings.
+    pub ping_interval: Option<Duration>,
+    /// How long to wait for the matching WebSocket pong before failing the stream.
+    pub pong_timeout: Option<Duration>,
+}
+
+impl Default for SchwabStreamerStartConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: None,
+            login_send_timeout: None,
+            login_ack_timeout: None,
+            ping_interval: Some(DEFAULT_STREAMER_PING_INTERVAL),
+            pong_timeout: Some(DEFAULT_STREAMER_PONG_TIMEOUT),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PendingPing {
+    payload: Vec<u8>,
+    deadline: Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PingAction {
+    None,
+    Send(Vec<u8>),
+    TimedOut,
+}
+
+#[derive(Debug)]
+struct PingTracker {
+    interval: Duration,
+    timeout: Duration,
+    next_ping_at: Instant,
+    pending: Option<PendingPing>,
+    next_payload: u64,
+}
+
+impl PingTracker {
+    fn new(now: Instant, interval: Duration, timeout: Duration) -> Self {
+        Self {
+            interval,
+            timeout,
+            next_ping_at: now + interval,
+            pending: None,
+            next_payload: 0,
+        }
+    }
+
+    fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    fn next_wakeup(&self) -> Instant {
+        self.pending
+            .as_ref()
+            .map_or(self.next_ping_at, |pending| pending.deadline)
+    }
+
+    fn poll(&mut self, now: Instant) -> PingAction {
+        if let Some(pending) = &self.pending {
+            return if now >= pending.deadline {
+                PingAction::TimedOut
+            } else {
+                PingAction::None
+            };
+        }
+
+        if now < self.next_ping_at {
+            return PingAction::None;
+        }
+
+        let payload = self.next_payload.to_be_bytes().to_vec();
+        self.next_payload = self.next_payload.wrapping_add(1);
+        self.pending = Some(PendingPing {
+            payload: payload.clone(),
+            deadline: now + self.timeout,
+        });
+        self.next_ping_at = now + self.interval;
+        PingAction::Send(payload)
+    }
+
+    fn on_pong(&mut self, payload: &[u8], now: Instant) -> bool {
+        let matches = self.pending.as_ref().is_some_and(|pending| {
+            now < pending.deadline && pending.payload.as_slice() == payload
+        });
+        if matches {
+            self.pending = None;
+            self.next_ping_at = now + self.interval;
+        }
+        matches
+    }
 }
 
 impl SchwabStreamer {
@@ -351,12 +458,19 @@ impl SchwabStreamer {
                 timeout(connect_timeout, connect_async(SCHWAB_STREAMER_API_URL))
                     .await
                     .map_err(|_| anyhow!("Timed out connecting to stream API"))?
-                    .expect("Failed to connect to stream API")
+                    .map_err(|e| anyhow!("Failed to connect to stream API: {e}"))?
             } else {
                 connect_async(SCHWAB_STREAMER_API_URL)
                     .await
-                    .expect("Failed to connect to stream API")
+                    .map_err(|e| anyhow!("Failed to connect to stream API: {e}"))?
             };
+
+            if let Err(e) = configure_stream_socket(ws_stream.get_ref().get_ref()) {
+                warn!(
+                    "Failed to configure TCP keepalive/nodelay on stream API socket: {}",
+                    e
+                );
+            }
 
             let (mut write, read) = ws_stream.split();
 
@@ -454,48 +568,136 @@ impl SchwabStreamer {
             wait_for_login_ack.await?;
         }
 
+        let ping_interval = config.ping_interval;
+        let pong_timeout = config.pong_timeout;
         let listener = tokio::spawn(async move {
-            while let Some(message_result) = read.next().await {
-                trace!("READER RECEIVED: {:?}", message_result);
-                match message_result {
-                    Ok(msg) => {
-                        if let Ok(text) = msg.into_text() {
-                            match serde_json::from_str::<TopLevelMessage>(&text) {
-                                Ok(message) => {
-                                    if !message.response.is_empty() {
-                                        let mut guard = inner_clone.lock().await;
-                                        for r in &message.response {
-                                            guard.handle_command_response(r);
+            let mut ping_tracker = ping_interval
+                .filter(|interval| !interval.is_zero())
+                .map(|interval| {
+                    let timeout = pong_timeout.unwrap_or(interval);
+                    debug!(
+                        "Enabling WebSocket ping keepalive: interval={:?}, pong_timeout={:?}",
+                        interval, timeout
+                    );
+                    PingTracker::new(Instant::now(), interval, timeout)
+                });
+
+            'listener: loop {
+                let next_ping_wakeup = ping_tracker.as_ref().map(PingTracker::next_wakeup);
+                tokio::select! {
+                    message_result = read.next() => {
+                        let Some(message_result) = message_result else {
+                            debug!("WebSocket stream ended");
+                            break;
+                        };
+                        trace!("READER RECEIVED: {:?}", message_result);
+                        let msg = match message_result {
+                            Ok(msg) => msg,
+                            Err(e) => {
+                                warn!("Error reading from WebSocket stream: {}", e);
+                                break;
+                            }
+                        };
+
+                        match msg {
+                            Message::Text(text) => {
+                                match serde_json::from_str::<TopLevelMessage>(&text) {
+                                    Ok(message) => {
+                                        if !message.response.is_empty() {
+                                            let mut guard = inner_clone.lock().await;
+                                            for r in &message.response {
+                                                guard.handle_command_response(r);
+                                            }
                                         }
-                                    }
 
-                                    if !message.data.is_empty() {
-                                        for streamer_data in message.data {
-                                            let messages: Vec<StreamerMessage> = streamer_data.into();
+                                        if !message.data.is_empty() {
+                                            for streamer_data in message.data {
+                                                let messages: Vec<StreamerMessage> = streamer_data.into();
 
-                                            for msg in messages {
-                                                if tx.send(msg).await.is_err() {
-                                                    debug!(
-                                                        "Stream receiver dropped. Closing listener task."
-                                                    );
-                                                    return;
+                                                for msg in messages {
+                                                    if tx.send(msg).await.is_err() {
+                                                        debug!(
+                                                            "Stream receiver dropped. Closing listener task."
+                                                        );
+                                                        break 'listener;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
+                                    Err(e) => {
+                                        warn!("Failed to deserialize message: {}, error: {}", text, e);
+                                    }
                                 }
-                                Err(e) => {
-                                    warn!("Failed to deserialize message: {}, error: {}", text, e);
-                                }
+                            }
+                            Message::Pong(payload) => {
+                                let matched = ping_tracker
+                                    .as_mut()
+                                    .is_some_and(|tracker| tracker.on_pong(payload.as_ref(), Instant::now()));
+                                trace!("Received WebSocket pong matched={}", matched);
+                            }
+                            Message::Ping(_) => {
+                                trace!("Received WebSocket ping; tungstenite will send pong");
+                            }
+                            Message::Close(frame) => {
+                                warn!("WebSocket stream closed by server: {:?}", frame);
+                                break;
+                            }
+                            other => {
+                                trace!("Ignoring non-text WebSocket message: {:?}", other);
                             }
                         }
                     }
-                    Err(e) => {
-                        warn!("Error reading from WebSocket stream: {}", e);
-                        break;
+                    _ = async {
+                        match next_ping_wakeup {
+                            Some(at) => sleep_until(at.into()).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let Some(tracker) = ping_tracker.as_mut() else {
+                            continue;
+                        };
+                        match tracker.poll(Instant::now()) {
+                            PingAction::Send(payload) => {
+                                let send_timeout = tracker.timeout();
+                                match timeout(
+                                    send_timeout,
+                                    send_ws_ping(&inner_clone, payload),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => trace!("Sent WebSocket ping"),
+                                    Ok(Err(e)) => {
+                                        warn!("Failed to send WebSocket ping: {e}");
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        warn!(
+                                            "Timed out sending WebSocket ping after {:?}",
+                                            send_timeout
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            PingAction::TimedOut => {
+                                warn!(
+                                    "Timed out waiting for WebSocket pong after {:?}",
+                                    tracker.timeout()
+                                );
+                                break;
+                            }
+                            PingAction::None => {}
+                        }
                     }
                 }
             }
+
+            drop(tx);
+            let mut guard = inner_clone.lock().await;
+            guard.is_active.store(false, Ordering::SeqCst);
+            // Drop the write half so the old socket closes promptly and callers reconnect.
+            let _ = guard.writer.take();
         });
 
         self.inner.lock().await.listener_handle = Some(Arc::new(listener));
@@ -610,12 +812,16 @@ impl SchwabStreamer {
     }
 
     pub async fn stop(&self) -> anyhow::Result<()> {
-        let mut guard = self.inner.lock().await;
-        if let Some(writer) = guard.writer.as_mut() {
-            writer.close().await?;
-        }
-        if let Some(handle) = guard.listener_handle.take() {
+        let (writer, listener_handle) = {
+            let mut guard = self.inner.lock().await;
+            guard.is_active.store(false, Ordering::SeqCst);
+            (guard.writer.take(), guard.listener_handle.take())
+        };
+        if let Some(handle) = listener_handle {
             handle.abort();
+        }
+        if let Some(mut writer) = writer {
+            writer.close().await?;
         }
         Ok(())
     }
@@ -624,6 +830,21 @@ impl SchwabStreamer {
         let inner = self.inner.lock().await;
         inner.is_active.load(Ordering::SeqCst)
     }
+}
+
+async fn send_ws_ping(
+    inner: &Arc<Mutex<SchwabStreamerInner>>,
+    payload: Vec<u8>,
+) -> anyhow::Result<()> {
+    let mut guard = inner.lock().await;
+    let writer = guard
+        .writer
+        .as_mut()
+        .ok_or_else(|| anyhow!("Streamer is not connected. Call start() first."))?;
+    writer
+        .send(Message::Ping(payload.into()))
+        .await
+        .map_err(|e| anyhow!("Failed to send WebSocket ping: {e}"))
 }
 
 fn build_message(
@@ -652,4 +873,128 @@ fn build_message(
         }]
     });
     Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn configure_stream_socket_enables_keepalive_and_nodelay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let stream = TcpStream::connect(address).await.unwrap();
+
+        configure_stream_socket(&stream).unwrap();
+
+        assert!(stream.nodelay().unwrap());
+        assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
+        drop(stream);
+        accept_task.await.unwrap();
+    }
+
+    #[test]
+    fn default_start_config_enables_ping_keepalive() {
+        let config = SchwabStreamerStartConfig::default();
+        assert_eq!(config.ping_interval, Some(Duration::from_secs(20)));
+        assert_eq!(config.pong_timeout, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn ping_tracker_sends_ping_and_accepts_matching_pong() {
+        let start = Instant::now();
+        let mut tracker = PingTracker::new(start, Duration::from_secs(20), Duration::from_secs(30));
+
+        assert_eq!(tracker.poll(start), PingAction::None);
+        let ping_at = start + Duration::from_secs(20);
+        assert_eq!(tracker.next_wakeup(), ping_at);
+        let PingAction::Send(payload) = tracker.poll(ping_at) else {
+            panic!("expected ping to be sent");
+        };
+
+        let pong_at = ping_at + Duration::from_secs(2);
+        assert!(!tracker.on_pong(b"wrong", pong_at));
+        assert_eq!(tracker.next_wakeup(), ping_at + Duration::from_secs(30));
+
+        assert!(tracker.on_pong(&payload, pong_at));
+        assert_eq!(tracker.next_wakeup(), pong_at + Duration::from_secs(20));
+        assert_eq!(
+            tracker.poll(pong_at + Duration::from_secs(1)),
+            PingAction::None
+        );
+    }
+
+    #[test]
+    fn ping_tracker_times_out_without_matching_pong() {
+        let start = Instant::now();
+        let mut tracker = PingTracker::new(start, Duration::from_secs(20), Duration::from_secs(30));
+        let ping_at = start + Duration::from_secs(20);
+
+        assert!(matches!(tracker.poll(ping_at), PingAction::Send(_)));
+        assert_eq!(tracker.next_wakeup(), ping_at + Duration::from_secs(30));
+        assert_eq!(
+            tracker.poll(ping_at + Duration::from_secs(29)),
+            PingAction::None
+        );
+        assert_eq!(
+            tracker.poll(ping_at + Duration::from_secs(30)),
+            PingAction::TimedOut
+        );
+    }
+
+    #[test]
+    fn ping_tracker_rejects_late_matching_pong() {
+        let start = Instant::now();
+        let mut tracker = PingTracker::new(start, Duration::from_secs(20), Duration::from_secs(30));
+        let ping_at = start + Duration::from_secs(20);
+        let PingAction::Send(payload) = tracker.poll(ping_at) else {
+            panic!("expected ping to be sent");
+        };
+
+        let deadline = ping_at + Duration::from_secs(30);
+        assert!(!tracker.on_pong(&payload, deadline));
+        assert_eq!(tracker.next_wakeup(), deadline);
+        assert_eq!(tracker.poll(deadline), PingAction::TimedOut);
+    }
+
+    #[test]
+    fn ping_tracker_starts_fresh_for_each_connection() {
+        let start = Instant::now();
+        let mut old_tracker =
+            PingTracker::new(start, Duration::from_secs(20), Duration::from_secs(30));
+        assert!(matches!(
+            old_tracker.poll(start + Duration::from_secs(20)),
+            PingAction::Send(_)
+        ));
+
+        let reconnect_at = start + Duration::from_secs(120);
+        let mut new_tracker =
+            PingTracker::new(reconnect_at, Duration::from_secs(20), Duration::from_secs(30));
+        assert_eq!(new_tracker.poll(reconnect_at), PingAction::None);
+        assert_eq!(
+            new_tracker.next_wakeup(),
+            reconnect_at + Duration::from_secs(20)
+        );
+        let PingAction::Send(payload) =
+            new_tracker.poll(reconnect_at + Duration::from_secs(20))
+        else {
+            panic!("expected ping to be sent");
+        };
+        assert_eq!(payload, 0_u64.to_be_bytes());
+    }
+
+    #[test]
+    fn ping_tracker_waits_for_pong_instead_of_sending_overlapping_pings() {
+        let start = Instant::now();
+        let mut tracker = PingTracker::new(start, Duration::from_secs(20), Duration::from_secs(50));
+        let ping_at = start + Duration::from_secs(20);
+
+        assert!(matches!(tracker.poll(ping_at), PingAction::Send(_)));
+        assert_eq!(
+            tracker.poll(ping_at + Duration::from_secs(20)),
+            PingAction::None
+        );
+        assert_eq!(tracker.next_wakeup(), ping_at + Duration::from_secs(50));
+    }
 }
