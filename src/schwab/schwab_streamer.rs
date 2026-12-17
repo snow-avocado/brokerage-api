@@ -22,7 +22,8 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use tracing::{debug, warn, trace};
 
-fn configure_tcp_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+fn configure_stream_socket(stream: &TcpStream) -> std::io::Result<()> {
+    stream.set_nodelay(true)?;
     let socket = socket2::SockRef::from(stream);
     socket.set_keepalive(true)?;
     socket.set_tcp_keepalive(
@@ -465,9 +466,9 @@ impl SchwabStreamer {
                     .map_err(|e| anyhow!("Failed to connect to stream API: {e}"))?
             };
 
-            if let Err(e) = configure_tcp_keepalive(ws_stream.get_ref().get_ref()) {
+            if let Err(e) = configure_stream_socket(ws_stream.get_ref().get_ref()) {
                 warn!(
-                    "Failed to configure TCP keepalive on stream API socket: {}",
+                    "Failed to configure TCP keepalive/nodelay on stream API socket: {}",
                     e
                 );
             }
@@ -858,14 +859,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn configure_tcp_keepalive_enables_keepalive() {
+    async fn configure_stream_socket_enables_keepalive_and_nodelay() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
         let stream = TcpStream::connect(address).await.unwrap();
 
-        configure_tcp_keepalive(&stream).unwrap();
+        configure_stream_socket(&stream).unwrap();
 
+        assert!(stream.nodelay().unwrap());
         assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
         drop(stream);
         accept_task.await.unwrap();
