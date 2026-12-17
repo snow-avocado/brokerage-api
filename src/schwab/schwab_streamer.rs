@@ -393,10 +393,9 @@ impl PingTracker {
     }
 
     fn on_pong(&mut self, payload: &[u8], now: Instant) -> bool {
-        let matches = self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.payload.as_slice() == payload);
+        let matches = self.pending.as_ref().is_some_and(|pending| {
+            now < pending.deadline && pending.payload.as_slice() == payload
+        });
         if matches {
             self.pending = None;
             self.next_ping_at = now + self.interval;
@@ -660,11 +659,26 @@ impl SchwabStreamer {
                         };
                         match tracker.poll(Instant::now()) {
                             PingAction::Send(payload) => {
-                                if let Err(e) = send_ws_ping(&inner_clone, payload).await {
-                                    warn!("Failed to send WebSocket ping: {e}");
-                                    break;
+                                let send_timeout = tracker.timeout();
+                                match timeout(
+                                    send_timeout,
+                                    send_ws_ping(&inner_clone, payload),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => trace!("Sent WebSocket ping"),
+                                    Ok(Err(e)) => {
+                                        warn!("Failed to send WebSocket ping: {e}");
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        warn!(
+                                            "Timed out sending WebSocket ping after {:?}",
+                                            send_timeout
+                                        );
+                                        break;
+                                    }
                                 }
-                                trace!("Sent WebSocket ping");
                             }
                             PingAction::TimedOut => {
                                 warn!(
@@ -679,8 +693,11 @@ impl SchwabStreamer {
                 }
             }
 
+            drop(tx);
+            let mut guard = inner_clone.lock().await;
+            guard.is_active.store(false, Ordering::SeqCst);
             // Drop the write half so the old socket closes promptly and callers reconnect.
-            let _ = inner_clone.lock().await.writer.take();
+            let _ = guard.writer.take();
         });
 
         self.inner.lock().await.listener_handle = Some(Arc::new(listener));
@@ -795,12 +812,16 @@ impl SchwabStreamer {
     }
 
     pub async fn stop(&self) -> anyhow::Result<()> {
-        let mut guard = self.inner.lock().await;
-        if let Some(writer) = guard.writer.as_mut() {
-            writer.close().await?;
-        }
-        if let Some(handle) = guard.listener_handle.take() {
+        let (writer, listener_handle) = {
+            let mut guard = self.inner.lock().await;
+            guard.is_active.store(false, Ordering::SeqCst);
+            (guard.writer.take(), guard.listener_handle.take())
+        };
+        if let Some(handle) = listener_handle {
             handle.abort();
+        }
+        if let Some(mut writer) = writer {
+            writer.close().await?;
         }
         Ok(())
     }
@@ -920,6 +941,47 @@ mod tests {
             tracker.poll(ping_at + Duration::from_secs(30)),
             PingAction::TimedOut
         );
+    }
+
+    #[test]
+    fn ping_tracker_rejects_late_matching_pong() {
+        let start = Instant::now();
+        let mut tracker = PingTracker::new(start, Duration::from_secs(20), Duration::from_secs(30));
+        let ping_at = start + Duration::from_secs(20);
+        let PingAction::Send(payload) = tracker.poll(ping_at) else {
+            panic!("expected ping to be sent");
+        };
+
+        let deadline = ping_at + Duration::from_secs(30);
+        assert!(!tracker.on_pong(&payload, deadline));
+        assert_eq!(tracker.next_wakeup(), deadline);
+        assert_eq!(tracker.poll(deadline), PingAction::TimedOut);
+    }
+
+    #[test]
+    fn ping_tracker_starts_fresh_for_each_connection() {
+        let start = Instant::now();
+        let mut old_tracker =
+            PingTracker::new(start, Duration::from_secs(20), Duration::from_secs(30));
+        assert!(matches!(
+            old_tracker.poll(start + Duration::from_secs(20)),
+            PingAction::Send(_)
+        ));
+
+        let reconnect_at = start + Duration::from_secs(120);
+        let mut new_tracker =
+            PingTracker::new(reconnect_at, Duration::from_secs(20), Duration::from_secs(30));
+        assert_eq!(new_tracker.poll(reconnect_at), PingAction::None);
+        assert_eq!(
+            new_tracker.next_wakeup(),
+            reconnect_at + Duration::from_secs(20)
+        );
+        let PingAction::Send(payload) =
+            new_tracker.poll(reconnect_at + Duration::from_secs(20))
+        else {
+            panic!("expected ping to be sent");
+        };
+        assert_eq!(payload, 0_u64.to_be_bytes());
     }
 
     #[test]
