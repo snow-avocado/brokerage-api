@@ -22,6 +22,17 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use tracing::{debug, warn, trace};
 
+fn configure_tcp_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    let socket = socket2::SockRef::from(stream);
+    socket.set_keepalive(true)?;
+    socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(3),
+    )
+}
+
 use crate::{
     schwab::{
         common::SCHWAB_STREAMER_API_URL,
@@ -265,12 +276,10 @@ impl SchwabStreamerInner {
             }
             Command::Login => {
                 debug!("Received login response: {:?}", response);
-                if let Some(content) = &response.content {
-                    if let Some(code) = content.get("code").and_then(Value::as_u64) {
-                        if code == 0 {
-                            self.is_active.store(true, Ordering::SeqCst);
-                        }
-                    }
+                if let Some(content) = &response.content
+                    && content.get("code").and_then(Value::as_u64) == Some(0)
+                {
+                    self.is_active.store(true, Ordering::SeqCst);
                 }
             }
             Command::Logout => {
@@ -351,12 +360,19 @@ impl SchwabStreamer {
                 timeout(connect_timeout, connect_async(SCHWAB_STREAMER_API_URL))
                     .await
                     .map_err(|_| anyhow!("Timed out connecting to stream API"))?
-                    .expect("Failed to connect to stream API")
+                    .map_err(|e| anyhow!("Failed to connect to stream API: {e}"))?
             } else {
                 connect_async(SCHWAB_STREAMER_API_URL)
                     .await
-                    .expect("Failed to connect to stream API")
+                    .map_err(|e| anyhow!("Failed to connect to stream API: {e}"))?
             };
+
+            if let Err(e) = configure_tcp_keepalive(ws_stream.get_ref().get_ref()) {
+                warn!(
+                    "Failed to configure TCP keepalive on stream API socket: {}",
+                    e
+                );
+            }
 
             let (mut write, read) = ws_stream.split();
 
@@ -652,4 +668,23 @@ fn build_message(
         }]
     });
     Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn configure_tcp_keepalive_enables_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let stream = TcpStream::connect(address).await.unwrap();
+
+        configure_tcp_keepalive(&stream).unwrap();
+
+        assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
+        drop(stream);
+        accept_task.await.unwrap();
+    }
 }

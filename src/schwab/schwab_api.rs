@@ -413,6 +413,7 @@ impl SchwabApi {
         response.json().await.map_err(Into::into)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn price_history(
         &self,
         symbol: String,
@@ -498,7 +499,7 @@ impl SchwabApi {
         let url = format!(
             "{}/markets/{}",
             SCHWAB_MARKET_DATA_API_URL,
-            market_id.to_string()
+            market_id
         );
 
         let params = parse_params(vec![("date", time_to_yyyymmdd(date))]);

@@ -41,7 +41,7 @@ where
 /// # Arguments
 ///
 /// * `params` - A `Vec` of `(&str, Option<T>)` tuples, where the first element is the parameter key
-///              and the second is an `Option` containing the parameter value.
+///   and the second is an `Option` containing the parameter value.
 ///
 /// # Returns
 ///
